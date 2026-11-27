@@ -548,6 +548,29 @@ export const layer: Layer.Layer<
           });
         },
       );
+      const batchMessages = run.queuedBatchMessageIds?.map((id) =>
+        projection.messages.find((candidate) => candidate.id === id),
+      );
+      if (batchMessages?.some((member) => member === undefined)) {
+        yield* settleStartFailure({
+          signal: "queued-batch-member-missing",
+          title: "Queued batch could not be delivered",
+          error: new ProviderTurnStartError({ runId, cause: "A queued batch member is missing." }),
+        });
+        return;
+      }
+      const userText =
+        batchMessages === undefined
+          ? projectComposerContextForProvider({
+              text: message.text,
+              records: message.context?.records ?? [],
+            })
+          : batchMessages
+              .map(
+                (member, index) =>
+                  `Queued message ${index + 1} of ${batchMessages.length}:\n${member?.text ?? ""}`,
+              )
+              .join("\n\n");
       if (message.attachments.length === 0 && message.text.trimStart().startsWith("/")) {
         const isEmptyCompaction =
           message.text.trim().toLowerCase() === "/compact" && !projection.hasConversation;
@@ -837,10 +860,6 @@ export const layer: Layer.Layer<
       });
       let effectiveHandoffs = handoffs;
       let resumeFellBack = false;
-      const userText = projectComposerContextForProvider({
-        text: message.text,
-        records: message.context?.records ?? [],
-      });
       // Codex and Claude parse /goal from the prompt, so it goes verbatim and history waits a turn.
       const goalDriver = session.driver === "codex" || session.driver === "claudeAgent";
       const goalCommand = goalDriver && parseGoalCommand(message) !== null;

@@ -528,7 +528,9 @@ export function isTerminalRunStatus(
 export function latestRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs">,
 ): OrchestrationV2Run | undefined {
-  return projection.runs.toSorted((left, right) => right.ordinal - left.ordinal)[0];
+  return projection.runs
+    .filter((run) => run.batchedIntoRunId === undefined)
+    .toSorted((left, right) => right.ordinal - left.ordinal)[0];
 }
 
 function latestRestartContinuation(
@@ -942,7 +944,8 @@ const make = Effect.gen(function* () {
           runId: selectedRun.id,
         });
       }
-      const run = latestRestartContinuation(runs, current);
+      const batch = runs.find((candidate) => candidate.id === current.batchedIntoRunId);
+      const run = latestRestartContinuation(runs, batch ?? current);
       const pending =
         isTerminalRunStatus(run.status) && (yield* orchestrator.restartContinuationPending(run));
       return { run, pending, settled: isTerminalRunStatus(run.status) && !pending };
@@ -1016,6 +1019,7 @@ const make = Effect.gen(function* () {
             untilDelegatedWorkSettled ||
             stored.event.type !== "run.updated" ||
             stored.event.payload.id === selectedRun.id ||
+            isTerminalRunStatus(stored.event.payload.status) ||
             stored.event.payload.restartContinuationOfRunId !== undefined,
         ),
       ),
@@ -1202,7 +1206,7 @@ const make = Effect.gen(function* () {
           const target =
             latestActiveRun(records) ??
             records.runs
-              .filter((run) => run.status !== "queued")
+              .filter((run) => run.status !== "queued" && run.batchedIntoRunId === undefined)
               .reduce<OrchestrationV2Run | undefined>(
                 (current, run) =>
                   current === undefined || run.ordinal > current.ordinal ? run : current,

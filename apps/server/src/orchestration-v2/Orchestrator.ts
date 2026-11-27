@@ -1904,6 +1904,46 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
 
+      const batchable = (run: OrchestrationV2Run, message: OrchestrationV2ConversationMessage) =>
+        run.queueHeld !== true &&
+        run.queuedBatchMessageIds === undefined &&
+        run.freshContext !== true &&
+        run.sourcePlanRef === undefined &&
+        run.restartContinuationOfRunId === undefined &&
+        run.usageLimitContinuationOfRunId === undefined &&
+        run.delegatedTaskId === undefined &&
+        run.workspacePreparation === undefined &&
+        message.context === undefined &&
+        message.notification === undefined &&
+        message.senderThreadId === undefined &&
+        message.scheduledTaskId === undefined &&
+        message.attachments.length === 0 &&
+        message.delegatedCompletion === undefined &&
+        message.idleCompaction === undefined &&
+        !isBufferedProviderNotification(message) &&
+        !message.text.trimStart().startsWith("/");
+      const batch: Array<{ run: OrchestrationV2Run; message: OrchestrationV2ConversationMessage }> =
+        [];
+      if (options?.queuedRunId === undefined && batchable(queuedRun, queuedMessage)) {
+        const ordered = queuedRunsInDeliveryOrder(projection).filter(
+          (run) => run.queueHeld !== true,
+        );
+        const messages = new Map(projection.messages.map((message) => [message.id, message]));
+        for (const run of ordered.slice(1)) {
+          const message = messages.get(run.userMessageId);
+          if (
+            message === undefined ||
+            !batchable(run, message) ||
+            run.providerThreadId !== storedQueuedRun.providerThreadId ||
+            !modelSelectionsEqual(
+              queuedRun.modelSelection,
+              queuedRunModelSelection(projection, run),
+            )
+          )
+            break;
+          batch.push({ run, message });
+        }
+      }
       const now = yield* DateTime.now;
       const targetAdapter = yield* providerAdapters.get(queuedRun.providerInstanceId).pipe(
         Effect.mapError(
@@ -2254,6 +2294,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         queuePosition: null,
         startedAt: null,
         contextHandoffId: activeHandoff?.id ?? null,
+        ...(batch.length === 0
+          ? {}
+          : {
+              queuedBatchMessageIds: [queuedMessage.id, ...batch.map(({ message }) => message.id)],
+            }),
         ...wakeWorkStartedAt(projection.runs, {
           notification: queuedMessage.notification,
           delegatedCompletion: queuedMessage.delegatedCompletion,
@@ -2509,6 +2554,43 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               yield* notificationTasks(threadId, queuedMessage, projection.subagents),
             ),
           },
+          ...batch.flatMap(({ run, message }, index) => [
+            {
+              type: "run.updated" as const,
+              threadId,
+              runId: run.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: now,
+              payload: {
+                ...run,
+                status: "cancelled" as const,
+                completedAt: now,
+                queuePosition: null,
+                batchedIntoRunId: queuedRun.id,
+              },
+            },
+            {
+              type: "turn-item.updated" as const,
+              threadId,
+              runId: queuedRun.id,
+              nodeId: rootNodeId,
+              providerInstanceId: queuedRun.providerInstanceId,
+              occurredAt: now,
+              payload: notificationTurnItem(
+                {
+                  ...userTurnItem,
+                  id: idAllocator.derive.userTurnItem({ messageId: message.id }),
+                  messageId: message.id,
+                  ordinal: userTurnItem.ordinal + index + 1,
+                  text: message.text,
+                  createdBy: message.createdBy,
+                  creationSource: message.creationSource,
+                },
+                message,
+                projection.subagents,
+              ),
+            },
+          ]),
           {
             type: "run.updated",
             threadId,
@@ -6213,7 +6295,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       projection.thread.worktreePath === null
         ? latestRun
         : undefined;
-    const queueBehindRun = activeRun ?? worktreeMissingRun;
+    // A late steer or a fresh send can acquire the lock before the terminal-event drain.
+    const queueBehindRun =
+      activeRun ??
+      worktreeMissingRun ??
+      (command.manualContinuationOfRunId === undefined &&
+      command.usageLimitContinuationOfRunId === undefined &&
+      command.restartContinuationOfRunId === undefined
+        ? nextQueuedRun(projection)
+        : undefined);
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const startsOrQueuesRun =
       dispatchMode.type === "defer_start" ||
@@ -12293,7 +12383,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       )
         ? Effect.void
         : Ref.update(effects, (existing) => [...existing, delegatedTasksStopEffect(command)]);
-    const latestRun = projection.runs.findLast((run) => run.status !== "queued");
+    const latestRun = latestExecutedRun(projection.runs) ?? undefined;
     const target =
       projection.runs.findLast(
         (run) =>
@@ -14164,6 +14254,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       if (stored.event.type !== "run.updated") return;
       const threadId = stored.event.threadId;
       const run = stored.event.payload;
+      if (run.batchedIntoRunId !== undefined) return;
       // Take parent and child locks sequentially, never nested: delegation holds the parent
       // while writing child events, so nesting parent inside child would invert the order.
       // The keyed semaphores are neither reentrant nor deadlock-aware.

@@ -445,7 +445,7 @@ it.effect("recurring fires skip a held or running instance and resume after sett
             Effect.as({} as never),
           ),
       }),
-      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({}),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/projects" }),
       Layer.mock(SecretRequests.SecretRequests)({}),
       NodeCrypto.layer,
       Scheduler.layer,

@@ -5159,8 +5159,178 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("gives the existing queue first claim when an idle send beats the drain", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const sink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const management = yield* ThreadManagementService.ThreadManagementService;
+      const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const threadId = ThreadId.make("batch-race");
+      const projectId = ProjectId.make("batch-race-project");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        threadId,
+        projectId,
+        commandId: CommandId.make("batch-race-create"),
+        createdBy: "user",
+        creationSource: "web",
+        title: "Batch race",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      const send = (text: string, dispatchMode: PortMode) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          threadId,
+          commandId: CommandId.make(`batch-race:${text}`),
+          messageId: MessageId.make(`batch-race:${text}`),
+          text,
+          attachments: [],
+          modelSelection,
+          createdBy: text === "Held" ? "user" : "agent",
+          creationSource: "server",
+          dispatchMode,
+        });
+      type PortMode =
+        | { type: "start_immediately" }
+        | { type: "queue_after_active" }
+        | { type: "steer_active"; targetRunId: RunId };
+      yield* send("Active", { type: "start_immediately" });
+      for (const text of ["First", "Second", "Held", "/goal barrier"]) {
+        yield* send(text, { type: "queue_after_active" });
+      }
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      const [active, first, second, held, barrier] = before.runs;
+      assert.isDefined(active);
+      assert.isDefined(first);
+      assert.isDefined(second);
+      assert.isDefined(held);
+      assert.isDefined(barrier);
+      const update = (run: typeof active) =>
+        sink.write({
+          events: [
+            {
+              id: EventId.make(`batch-race:${run.id}:${run.status}`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: run.completedAt ?? run.requestedAt,
+              payload: run,
+            },
+          ],
+        });
+      yield* update({ ...held, queueHeld: true });
+      yield* outbox.cancelUnsettled({
+        threadId,
+        effectTypes: ["provider-turn.start"],
+        reason: "fixture",
+      });
+      const reached = yield* Deferred.make<void>();
+      const release = yield* Deferred.make<void>();
+      const lock = executor.withLock;
+      let gated = false;
+      const observe: ThreadCommandExecutor.ThreadCommandExecutor["Service"]["withLock"] = (
+        key,
+        work,
+      ) => {
+        if (key !== threadId || gated) return lock(key, work);
+        gated = true;
+        return Deferred.succeed(reached, undefined).pipe(
+          Effect.andThen(Deferred.await(release)),
+          Effect.andThen(lock(key, work)),
+        );
+      };
+      const spy = vi.spyOn(executor, "withLock").mockImplementation(observe);
+      const sequence = yield* orchestrator.getThreadEventSequence(threadId);
+      const promotion = yield* sink.stream({ threadId, afterSequence: sequence }).pipe(
+        Stream.filter(
+          (item) => item.event.type === "run.updated" && item.event.payload.status === "starting",
+        ),
+        Stream.runHead,
+        Effect.forkChild,
+      );
+      yield* Effect.gen(function* () {
+        yield* update({ ...active, status: "completed", completedAt: yield* DateTime.now });
+        yield* Deferred.await(reached);
+        const result = yield* send("Late", { type: "steer_active", targetRunId: active.id });
+        assert.isTrue(
+          result.storedEvents.some(
+            ({ event }) => event.type === "run.created" && event.payload.status === "queued",
+          ),
+        );
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => spy.mockRestore()).pipe(
+            Effect.andThen(Deferred.succeed(release, undefined)),
+          ),
+        ),
+      );
+      const promoted = yield* Fiber.join(promotion);
+      if (Option.isNone(promoted)) return yield* Effect.die("No queued promotion");
+      assert.equal(promoted.value.event.runId, first.id);
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      const leader = after.runs.find((run) => run.id === first.id);
+      assert.isDefined(leader);
+      assert.deepEqual(leader.queuedBatchMessageIds, [first.userMessageId, second.userMessageId]);
+      assert.equal(after.runs.find((run) => run.id === second.id)?.batchedIntoRunId, leader.id);
+      assert.isTrue(after.runs.find((run) => run.id === held.id)?.queueHeld);
+      assert.equal(after.runs.find((run) => run.id === barrier.id)?.status, "queued");
+      assert.deepEqual(
+        after.turnItems.flatMap((item) =>
+          item.runId === leader.id && item.type === "user_message" ? [item.messageId] : [],
+        ),
+        [first.userMessageId, second.userMessageId],
+      );
+      const starts = () =>
+        outbox.listByCommandId(CommandId.make(`command:system:start-queued:${first.id}`));
+      assert.deepEqual(
+        (yield* starts()).filter((row) => row.status === "pending").map((row) => row.request),
+        [{ type: "provider-turn.start", runId: leader.id }],
+      );
+      const input = { projectId, threadId, runId: second.id, timeoutMs: 10_000 };
+      const waiting = yield* management.waitForThread(input).pipe(Effect.forkChild);
+      yield* recovery.reconcile("startup");
+      const recovered = yield* orchestrator.getThreadProjection(threadId);
+      assert.isTrue(recovered.runs.find((run) => run.id === leader.id)?.queueHeld);
+      assert.equal(recovered.runs.find((run) => run.id === second.id)?.batchedIntoRunId, leader.id);
+      yield* orchestrator.dispatch({
+        type: "queued-run.start",
+        threadId,
+        runId: leader.id,
+        commandId: CommandId.make("batch-race-resume"),
+      });
+      const start = yield* projections.getTurnStartContext(threadId, leader.id);
+      const restarted = start.runs.find((run) => run.id === leader.id);
+      assert.isDefined(restarted);
+      assert.equal(restarted.status, "starting");
+      assert.deepEqual(
+        restarted.queuedBatchMessageIds?.map(
+          (id) => start.messages.find((message) => message.id === id)?.text,
+        ),
+        ["First", "Second"],
+      );
+      assert.lengthOf(
+        (yield* starts()).filter((row) => row.status === "pending"),
+        1,
+      );
+      yield* update({ ...restarted, status: "completed", completedAt: yield* DateTime.now });
+      const result = yield* Fiber.join(waiting);
+      assert.equal(result.run?.id, leader.id);
+      assert.equal(result.run?.status, "completed");
+      assert.isFalse(result.timedOut);
+      assert.equal((yield* management.waitForThread(input)).run?.id, leader.id);
+    }),
+  );
+
   it.effect.each([false, true])(
-    "promotes only one queued run after each terminal run (notification: %s)",
+    "promotes only one queued run across a compatibility barrier (notification: %s)",
     (automatic) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -5222,7 +5392,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
           commandId: CommandId.make(`runtime-layer-serialized-queue-second-${automatic}`),
           threadId,
           messageId: MessageId.make(`runtime-layer-serialized-queue-second-${automatic}`),
-          text: "Second queued",
+          text: "/goal Second queued",
           attachments: [],
           modelSelection,
           dispatchMode: { type: "queue_after_active" },
@@ -6715,7 +6885,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         yield* orchestrator.dispatch(resume);
         const resumed = yield* orchestrator.getThreadProjection(threadId);
         assert.equal(resumed.runs.find((run) => run.id === second.id)?.status, "starting");
-        assert.equal(resumed.runs.find((run) => run.id === first.id)?.status, "queued");
+        assert.equal(resumed.runs.find((run) => run.id === first.id)?.batchedIntoRunId, second.id);
         assert.isFalse(resumed.runs.some((run) => run.status === "queued" && run.queueHeld));
         assert.equal(
           resumed.messages.find((row) => row.id === second.userMessageId)?.text,

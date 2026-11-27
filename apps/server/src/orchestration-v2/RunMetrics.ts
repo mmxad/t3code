@@ -56,7 +56,7 @@ export const makeRunOutcomeRecorder = <E>(
     for (const { event } of events) {
       if (event.type !== "run.updated") continue;
       const run = event.payload;
-      if (!OUTCOMES.has(run.status)) continue;
+      if (run.batchedIntoRunId !== undefined || !OUTCOMES.has(run.status)) continue;
       let delegated = run.delegatedTaskId !== undefined || delegatedThreads.get(run.threadId);
       if (delegated === undefined) {
         delegated = yield* isSubagentThread(run.threadId).pipe(Effect.orElseSucceed(() => false));

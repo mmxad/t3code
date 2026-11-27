@@ -376,10 +376,14 @@ export const make = Effect.gen(function* () {
           .map((message) => message.id),
       );
       // A saved user message the provider never accepted stays available through the held queue.
-      const retryableRuns = unstartedRuns.filter((run) =>
-        retryableMessageIds.has(run.userMessageId),
+      const retryableRuns = unstartedRuns.filter(
+        (run) =>
+          retryableMessageIds.has(run.userMessageId) || run.queuedBatchMessageIds !== undefined,
       );
       const retryableRunIds = new Set(retryableRuns.map((run) => run.id));
+      for (const run of retryableRuns) {
+        for (const id of run.queuedBatchMessageIds ?? []) retryableMessageIds.add(id);
+      }
       const retryableItems =
         retryableRuns.length === 0
           ? []
