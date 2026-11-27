@@ -6366,11 +6366,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (command.manualContinuationOfRunId === undefined &&
       command.usageLimitContinuationOfRunId === undefined &&
       command.restartContinuationOfRunId === undefined
-        ? dispatchMode.type === "start_immediately" &&
-          command.createdBy === "user" &&
-          command.scheduledTaskId === undefined
-          ? nextQueuedRun(projection)
-          : queuedRunsInDeliveryOrder(projection)[0]
+        ? queuedRunsInDeliveryOrder(projection)[0]
         : undefined);
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const startsOrQueuesRun =

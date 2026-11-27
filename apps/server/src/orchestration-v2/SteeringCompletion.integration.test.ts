@@ -768,18 +768,25 @@ it.effect("sends a selected held message once and preserves the remaining queue 
           threadId,
           runId: selected.id,
         };
-        yield* orchestrator.dispatch(command);
+        const rejected = yield* orchestrator.dispatch(command).pipe(Effect.flip);
+        assert.equal(rejected._tag, "OrchestratorDispatchError");
+        const stillHeld = yield* orchestrator.getThreadProjection(threadId);
+        assert.isTrue(stillHeld.runs.filter((run) => run.status === "queued").every((run) => run.queueHeld));
+        assert.lengthOf(started, 1);
+        const head = before.runs.find((run) => run.userMessageId === MessageId.make("message:queued-first"))!;
+        const startHead = { ...command, commandId: CommandId.make("send-head"), runId: head.id };
+        yield* orchestrator.dispatch(startHead);
         yield* worker.drain();
-        yield* orchestrator.dispatch(command);
+        yield* orchestrator.dispatch(startHead);
         yield* worker.drain();
         const after = yield* orchestrator.getThreadProjection(threadId);
-        assert.equal(after.runs.find((run) => run.id === selected.id)?.status, "running");
+        assert.equal(after.runs.find((run) => run.id === head.id)?.status, "running");
         assert.deepEqual(
           started.map((input) => input.message.text),
-          ["first", "selected"],
+          ["first", "queued-first"],
         );
-        assert.equal(started[1]?.runId, selected.id);
-        assert.equal(started[1]?.message.messageId, selected.userMessageId);
+        assert.equal(started[1]?.runId, head.id);
+        assert.equal(started[1]?.message.messageId, head.userMessageId);
         assert.deepEqual(started[1]?.modelSelection, runSelection);
         assert.deepEqual(steered, []);
         assert.lengthOf(
@@ -788,12 +795,12 @@ it.effect("sends a selected held message once and preserves the remaining queue 
         );
         assert.deepEqual(
           after.runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
-          [MessageId.make("message:queued-first"), MessageId.make("message:queued-last")],
+          [MessageId.make("message:selected"), MessageId.make("message:queued-last")],
         );
-        assert.isFalse(after.runs.some((run) => run.status === "queued" && run.queueHeld));
+        assert.isTrue(after.runs.filter((run) => run.status === "queued").every((run) => run.queueHeld));
         const duplicate = yield* orchestrator
           .dispatch({
-            ...command,
+            ...startHead,
             commandId: CommandId.make("send-selected-again"),
           })
           .pipe(Effect.flip);
