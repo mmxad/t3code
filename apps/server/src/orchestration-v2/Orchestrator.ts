@@ -829,7 +829,8 @@ function worktreeSetupPending(
 function nextQueuedRun(
   projection: Pick<OrchestrationV2ThreadProjection, "runs" | "messages">,
 ): OrchestrationV2Run | undefined {
-  return queuedRunsInDeliveryOrder(projection).find((run) => run.queueHeld !== true);
+  const head = queuedRunsInDeliveryOrder(projection)[0];
+  return head?.queueHeld === true ? undefined : head;
 }
 
 function followsCurrentConversation(
@@ -1913,6 +1914,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         run.usageLimitContinuationOfRunId === undefined &&
         run.delegatedTaskId === undefined &&
         run.workspacePreparation === undefined &&
+        message.creationSource !== "provider" &&
         message.context === undefined &&
         message.notification === undefined &&
         message.senderThreadId === undefined &&
@@ -1925,9 +1927,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       const batch: Array<{ run: OrchestrationV2Run; message: OrchestrationV2ConversationMessage }> =
         [];
       if (options?.queuedRunId === undefined && batchable(queuedRun, queuedMessage)) {
-        const ordered = queuedRunsInDeliveryOrder(projection).filter(
-          (run) => run.queueHeld !== true,
-        );
+        const ordered = queuedRunsInDeliveryOrder(projection);
+        let batchBytes = Buffer.byteLength(queuedMessage.text) + 64;
         const messages = new Map(projection.messages.map((message) => [message.id, message]));
         for (const run of ordered.slice(1)) {
           const message = messages.get(run.userMessageId);
@@ -1941,6 +1942,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             )
           )
             break;
+          const bytes = Buffer.byteLength(message.text) + 64;
+          if (batchBytes + bytes > 16_384) break;
+          batchBytes += bytes;
           batch.push({ run, message });
         }
       }
@@ -2286,6 +2290,29 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         ),
         updatedAt: now,
       };
+      const savedMembers = queuedRun.queuedBatchMessageIds
+        ?.slice(1)
+        .map((id) => projection.messages.find((message) => message.id === id));
+      const batchMembers =
+        savedMembers === undefined
+          ? batch.map(({ message }) => message)
+          : savedMembers.filter((message) => message !== undefined);
+      if (savedMembers !== undefined && batchMembers.length !== savedMembers.length) {
+        yield* Effect.logWarning("Holding queued batch with missing member records", {
+          threadId,
+          runId: queuedRun.id,
+        });
+        yield* writeSystemEvents([
+          {
+            type: "run.updated",
+            threadId,
+            runId: queuedRun.id,
+            occurredAt: now,
+            payload: { ...queuedRun, queueHeld: true },
+          },
+        ]);
+        return;
+      }
       const startingRun: OrchestrationV2Run = {
         ...queuedRun,
         providerThreadId: queuedProviderThread.id,
@@ -2554,43 +2581,69 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               yield* notificationTasks(threadId, queuedMessage, projection.subagents),
             ),
           },
-          ...batch.flatMap(({ run, message }, index) => [
-            {
-              type: "run.updated" as const,
+          ...batch.flatMap(({ run }) => {
+            const attempt = projection.attempts.find((entry) => entry.id === run.activeAttemptId);
+            const node = projection.nodes.find((entry) => entry.id === run.rootNodeId);
+            const scope = {
               threadId,
               runId: run.id,
               providerInstanceId: run.providerInstanceId,
               occurredAt: now,
-              payload: {
-                ...run,
-                status: "cancelled" as const,
-                completedAt: now,
-                queuePosition: null,
-                batchedIntoRunId: queuedRun.id,
-              },
-            },
-            {
-              type: "turn-item.updated" as const,
-              threadId,
-              runId: queuedRun.id,
-              nodeId: rootNodeId,
-              providerInstanceId: queuedRun.providerInstanceId,
-              occurredAt: now,
-              payload: notificationTurnItem(
-                {
-                  ...userTurnItem,
-                  id: idAllocator.derive.userTurnItem({ messageId: message.id }),
-                  messageId: message.id,
-                  ordinal: userTurnItem.ordinal + index + 1,
-                  text: message.text,
-                  createdBy: message.createdBy,
-                  creationSource: message.creationSource,
+            };
+            return [
+              ...(attempt === undefined
+                ? []
+                : [
+                    {
+                      ...scope,
+                      type: "run-attempt.updated" as const,
+                      payload: { ...attempt, status: "cancelled" as const, completedAt: now },
+                    },
+                  ]),
+              ...(node === undefined
+                ? []
+                : [
+                    {
+                      ...scope,
+                      type: "node.updated" as const,
+                      payload: { ...node, status: "cancelled" as const, completedAt: now },
+                    },
+                  ]),
+              {
+                ...scope,
+                type: "run.updated" as const,
+                payload: {
+                  ...run,
+                  status: "cancelled" as const,
+                  completedAt: now,
+                  queuePosition: null,
+                  batchedIntoRunId: queuedRun.id,
                 },
-                message,
-                projection.subagents,
-              ),
-            },
-          ]),
+              },
+            ];
+          }),
+          ...batchMembers.map((message) => ({
+            type: "turn-item.updated" as const,
+            threadId,
+            runId: queuedRun.id,
+            nodeId: rootNodeId,
+            providerInstanceId: queuedRun.providerInstanceId,
+            occurredAt: now,
+            payload: notificationTurnItem(
+              {
+                ...userTurnItem,
+                id: idAllocator.derive.userTurnItem({ messageId: message.id }),
+                messageId: message.id,
+                text: message.text,
+                createdBy: message.createdBy,
+                creationSource: message.creationSource,
+                // EventSink allocates the actual non-overlapping timeline position.
+                ordinal: 0,
+              },
+              message,
+              projection.subagents,
+            ),
+          })),
           {
             type: "run.updated",
             threadId,
@@ -2689,7 +2742,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         .map((message) => message.id),
     );
     const now = yield* DateTime.now;
-    const released = held.filter((run) => unattended.has(run.userMessageId));
+    const released = held.filter(
+      (run) => run.queuedBatchMessageIds === undefined && unattended.has(run.userMessageId),
+    );
     if (released.length === 0) return;
     yield* writeSystemEvents(
       released.map((run) => ({
@@ -2707,18 +2762,26 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     const threadIds = yield* projectionStore.getRecoveryThreadIds("queued-runs");
     let resumed = 0;
     for (const threadId of threadIds) {
-      const resumedThread = yield* Effect.gen(function* () {
-        if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
-        yield* threadDispatch.withLock(threadId, startNextQueuedRun(threadId));
-        return true;
-      }).pipe(
-        Effect.catch((cause) =>
-          Effect.logWarning("Failed to resume queued V2 run after recovery", {
-            threadId,
-            cause,
-          }).pipe(Effect.as(false)),
-        ),
-      );
+      const resumedThread = yield* threadDispatch
+        .withLock(
+          threadId,
+          Effect.gen(function* () {
+            if (!(yield* projectionStore.canStartQueuedRun(threadId))) return false;
+            const head = nextQueuedRun(yield* readCommandProjection(threadId));
+            if (head === undefined) return false;
+            yield* startNextQueuedRun(threadId);
+            const after = yield* projectionStore.getThreadRecords(threadId, ["runs"]);
+            return after.runs.find((run) => run.id === head.id)?.status === "starting";
+          }),
+        )
+        .pipe(
+          Effect.catch((cause) =>
+            Effect.logWarning("Failed to resume queued V2 run after recovery", {
+              threadId,
+              cause,
+            }).pipe(Effect.as(false)),
+          ),
+        );
       if (resumedThread) {
         resumed += 1;
       }
@@ -3296,49 +3359,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       yield* dispatchThreadMutation(command, events, effects);
       if (command.wake === undefined) return;
-      const wake = command.wake;
-      const watchKey = [key.host, key.repository, String(key.number), command.startedAt]
-        .map((part) => `${part.length}:${part}`)
-        .join("");
-      const projection = yield* readCommandProjection(command.threadId);
-      const tail = queuedRunsInDeliveryOrder(projection).at(-1);
-      const pending = projection.messages.find((message) => message.id === tail?.userMessageId);
-      const previous = pending?.notification;
-      // Only the queue tail can absorb an update without moving it ahead of other work.
-      // Preserve both reports: the watch persists deltas, not a complete snapshot.
-      if (
-        tail !== undefined &&
-        tail.queueHeld !== true &&
-        pending !== undefined &&
-        pending.creationSource === "server" &&
-        pending.createdBy === "agent" &&
-        previous?.source.kind === "monitor" &&
-        previous.source.watchKey === watchKey &&
-        pending.text.length + wake.text.length <= 32_000
-      ) {
-        const now = yield* DateTime.now;
-        yield* emit(
-          events,
-          command,
-        )({
-          type: "message.updated",
-          threadId: command.threadId,
-          runId: tail.id,
-          providerInstanceId: tail.providerInstanceId,
-          occurredAt: now,
-          payload: {
-            ...pending,
-            text: `${pending.text}\n\n${wake.text}`,
-            updatedAt: now,
-            notification: {
-              ...wake.notification,
-              source: { kind: "monitor", watchKey },
-              outcome: previous.outcome === "failed" ? "failed" : wake.notification.outcome,
-            },
-          },
-        });
-        return;
-      }
       yield* dispatchMessage(
         {
           type: "message.dispatch",
@@ -3346,7 +3366,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId: command.threadId,
           messageId: command.wake.messageId,
           text: command.wake.text,
-          notification: { ...wake.notification, source: { kind: "monitor", watchKey } },
+          notification: command.wake.notification,
           attachments: [],
           dispatchMode: { type: "queue_after_active" },
           createdBy: "agent",
@@ -6345,7 +6365,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       (command.manualContinuationOfRunId === undefined &&
       command.usageLimitContinuationOfRunId === undefined &&
       command.restartContinuationOfRunId === undefined
-        ? nextQueuedRun(projection)
+        ? dispatchMode.type === "start_immediately" &&
+          command.createdBy === "user" &&
+          command.scheduledTaskId === undefined
+          ? nextQueuedRun(projection)
+          : queuedRunsInDeliveryOrder(projection)[0]
         : undefined);
     const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const startsOrQueuesRun =
@@ -6353,31 +6377,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       dispatchMode.type === "start_immediately" ||
       dispatchMode.type === "queue_after_active";
     const shouldQueue = queueBehindRun !== undefined && startsOrQueuesRun;
-    // Client messages resume held queues; server continuations and scheduled tasks do not.
-    // Provider failure or usage limits re-hold the queue.
     const worktreeSetupUnresolved = worktreeSetupPending(projection);
-    const sentByUserFromClient =
-      command.createdBy === "user" &&
-      (command.creationSource === "web" || command.creationSource === "mobile") &&
-      command.scheduledTaskId === undefined;
-    const heldRunsToRelease =
-      sentByUserFromClient && startsOrQueuesRun && !worktreeSetupUnresolved
-        ? projection.runs.filter((run) => run.status === "queued" && run.queueHeld === true)
-        : [];
-    const releasedAt = yield* DateTime.now;
-    for (const held of heldRunsToRelease) {
-      yield* emit(
-        events,
-        command,
-      )({
-        type: "run.updated",
-        threadId: command.threadId,
-        runId: held.id,
-        providerInstanceId: held.providerInstanceId,
-        occurredAt: releasedAt,
-        payload: { ...held, queueHeld: false },
-      });
-    }
     if (shouldQueue) {
       if (pendingMergeBackTransfers.length > 0) {
         return yield* new OrchestratorDispatchError({
@@ -6499,8 +6499,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         rootNodeId,
         activeAttemptId: attemptId,
         status: "queued",
-        ...(worktreeMissingRun !== undefined ||
-        (heldRunsToRelease.length === 0 && queueIsHeld && !wakeSkipsHold)
+        ...(worktreeMissingRun !== undefined || (queueIsHeld && !wakeSkipsHold)
           ? { queueHeld: true }
           : {}),
         queuePosition:
@@ -10011,6 +10010,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         cause: `Queued run ${command.queuedRunId} is not queued.`,
       });
     }
+    if (queuedRun.queuedBatchMessageIds !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "A recovered batch cannot be edited or steered. Resume it as a queued turn.",
+      });
+    }
     const queuedRootNode =
       queuedRun.rootNodeId === null
         ? undefined
@@ -10402,6 +10408,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         commandId: command.commandId,
         commandType: command.type,
         cause: `Run ${command.runId} is not queued.`,
+      });
+    }
+    if (queuedRun.queuedBatchMessageIds !== undefined) {
+      return yield* new OrchestratorDispatchError({
+        commandId: command.commandId,
+        commandType: command.type,
+        cause: "A recovered batch cannot be edited or steered. Resume it as a queued turn.",
       });
     }
     const queuedMessage = projection.messages.find(
@@ -13834,6 +13847,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           );
           if (
             selectedRun === undefined ||
+            queuedRunsInDeliveryOrder(projection)
+              .slice(
+                0,
+                queuedRunsInDeliveryOrder(projection).findIndex((run) => run.id === selectedRunId),
+              )
+              .some((run) => run.queueHeld === true) ||
             selectedMessage === undefined ||
             selectedMessage.delegatedCompletion !== undefined ||
             selectedMessage.notification !== undefined ||
@@ -13862,7 +13881,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           });
         }
         const now = yield* DateTime.now;
-        const queued = projection.runs.filter((run) => run.status === "queued");
+        const queued = projection.runs.filter(
+          (run) =>
+            run.status === "queued" && (selectedRunId === undefined || run.id === selectedRunId),
+        );
         for (const run of queued) {
           yield* emit(
             events,

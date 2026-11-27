@@ -421,6 +421,82 @@ export const layer: Layer.Layer<
           cause: `Run ${runId} is missing its execution projection state.`,
         });
       }
+      const holdUnsentBatch = Effect.fn("ProviderTurnStartService.holdUnsentBatch")(function* (
+        expectedStatus: "starting" | "running",
+        message: string,
+      ) {
+        const members = run.queuedBatchMessageIds;
+        if (members === undefined) return false;
+        const now = yield* DateTime.now;
+        const scope = {
+          threadId: run.threadId,
+          runId,
+          nodeId: rootNode.id,
+          providerInstanceId: run.providerInstanceId,
+          occurredAt: now,
+        };
+        const payloads = [
+          {
+            type: "run.updated" as const,
+            payload: {
+              ...run,
+              status: "queued" as const,
+              queueHeld: true,
+              queuePosition: 1,
+              startedAt: null,
+              completedAt: null,
+            },
+          },
+          {
+            type: "run-attempt.updated" as const,
+            payload: {
+              ...attempt,
+              status: "pending" as const,
+              startedAt: null,
+              completedAt: null,
+            },
+          },
+          {
+            type: "node.updated" as const,
+            payload: {
+              ...rootNode,
+              status: "pending" as const,
+              startedAt: null,
+              completedAt: null,
+            },
+          },
+          ...projection.turnItems.flatMap((item) =>
+            item.type === "user_message" && members.includes(item.messageId)
+              ? [
+                  {
+                    type: "turn-item.updated" as const,
+                    payload: {
+                      ...item,
+                      status: "pending" as const,
+                      startedAt: null,
+                      completedAt: null,
+                      updatedAt: now,
+                    },
+                  },
+                ]
+              : [],
+          ),
+        ];
+        const events = yield* Effect.forEach(payloads, (event) =>
+          idAllocator.allocate
+            .event({ threadId: run.threadId })
+            .pipe(Effect.map((id): OrchestrationV2DomainEvent => ({ ...scope, ...event, id }))),
+        );
+        const result = yield* eventSink.writeIfRunCurrent({
+          ...scope,
+          activeAttemptId: attempt.id,
+          expectedStatus,
+          events,
+        });
+        if (result.committed)
+          yield* Effect.logWarning(message, { runId, memberCount: members.length });
+        return result.committed;
+      });
       const settleRunBeforeStart = Effect.fn("orchestrationV2.providerTurnStart.settleBeforeStart")(
         function* (input: {
           readonly signal: string;
@@ -522,6 +598,7 @@ export const layer: Layer.Layer<
           readonly error: Error;
           readonly message?: string;
         }) {
+          if (yield* holdUnsentBatch("starting", failed.title)) return;
           const nestedCause = "cause" in failed.error ? failed.error.cause : undefined;
           yield* settleRunBeforeStart({
             signal: failed.signal,
@@ -1720,6 +1797,13 @@ export const layer: Layer.Layer<
           (legacyInputRunIds.size > 0 &&
             sameNativeThread &&
             !acceptedAttempts.some((source) => source.nativeThreadId !== undefined)),
+        recoverRefusedStart: (error) =>
+          refusedBeforePrompt(error)
+            ? holdUnsentBatch(
+                "running",
+                "Provider refused queued batch before accepting its prompt",
+              )
+            : Effect.succeed(false),
         shouldStartProviderTurn: runControls.shouldStartProviderTurn,
         shouldFinalizeRun: runControls.shouldFinalizeRun,
         hasUnpairedRunInterruptRequest: runControls.hasUnpairedRunInterruptRequest,

@@ -308,6 +308,16 @@ function iso(value: DateTime.DateTime): string {
 
 const localNow = DateTime.withCurrentZoneLocal(DateTime.nowInCurrentZone);
 
+function scheduledFireKey(task: Pick<ScheduledTask, "id" | "createdAt">, at: number) {
+  return `${JSON.stringify([task.id, task.createdAt])}:${at}:scheduled`;
+}
+
+function recurringMessageId(task: ScheduledTask) {
+  if (task.lastRunAt === null || task.schedule.type === "once" || task.schedule.type === "webhook")
+    return null;
+  return `scheduled-task-message:${scheduledFireKey(task, Date.parse(task.lastRunAt))}`;
+}
+
 function nextRunAt(
   task: Pick<ScheduledTask, "enabled" | "schedule">,
   from: DateTime.DateTime,
@@ -845,6 +855,51 @@ export const layer = Layer.effect(
       ),
     );
 
+    // Resolve the durable dispatch by its original message, not by the scheduler fiber.
+    const findRecurringRun = (messageId: string) =>
+      sql<{ status: string }>`
+        SELECT run.status FROM orchestration_v2_projection_messages AS message
+        JOIN orchestration_v2_projection_runs AS run
+          ON run.run_id = message.run_id AND run.thread_id = message.thread_id
+        WHERE message.message_id = ${messageId}
+      `.pipe(
+        NodeSqliteClient.readOnly,
+        Effect.map((rows) => rows[0]),
+      );
+
+    const settleRecurringRuns = Effect.fn("ScheduledTaskService.settleRecurringRuns")(function* (
+      now: DateTime.DateTime,
+    ) {
+      const rows = yield* sql<ScheduledTaskRow>`
+          SELECT * FROM scheduled_tasks WHERE last_run_status = 'running'
+            AND last_run_webhook_delivery_id IS NULL
+        `.pipe(NodeSqliteClient.readOnly);
+      for (const row of rows) {
+        const decoded = yield* Effect.result(decodeRow(row));
+        if (Result.isFailure(decoded)) continue;
+        const task = decoded.success;
+        const messageId = recurringMessageId(task);
+        if (messageId === null) continue;
+        const run = yield* findRecurringRun(messageId);
+        if (
+          run === undefined ||
+          !["completed", "interrupted", "cancelled", "failed"].includes(run.status)
+        )
+          continue;
+        const success = run.status === "completed";
+        const changed = yield* sql`
+            UPDATE scheduled_tasks SET updated_at = ${iso(now)},
+              last_run_status = ${success ? "succeeded" : "failed"},
+              last_run_error = ${success ? null : `Scheduled turn ${run.status}.`},
+              run_count = run_count + 1
+            WHERE task_id = ${task.id} AND created_at = ${task.createdAt}
+              AND last_run_at = ${task.lastRunAt} AND last_run_status = 'running'
+            RETURNING task_id
+          `;
+        if (changed.length > 0) yield* notifyChanged;
+      }
+    });
+
     const runTask = Effect.fn("ScheduledTaskService.runTask")(function* (
       task: ScheduledTask,
       trigger: "scheduled" | "manual" | "webhook",
@@ -871,6 +926,11 @@ export const layer = Layer.effect(
           }
           return { task, threadId: null, dispatchFailed: false };
         }
+        if (trigger === "manual" && active.lastRunStatus === "running") {
+          const pendingMessage = recurringMessageId(active);
+          if (pendingMessage !== null && (yield* findRecurringRun(pendingMessage)) !== undefined)
+            return yield* taskError("A scheduled turn is still pending.", { taskId: active.id });
+        }
         if (
           webhook !== undefined &&
           (yield* sql`SELECT 1 FROM scheduled_task_webhook_pending WHERE delivery_id = ${webhook.deliveryId} AND state = 'completed'`.pipe(
@@ -886,7 +946,8 @@ export const layer = Layer.effect(
           active.nextRunAt === null ? Option.none() : DateTime.make(active.nextRunAt);
         if (
           trigger === "scheduled" &&
-          (!active.enabled ||
+          (active.createdAt !== task.createdAt ||
+            !active.enabled ||
             Option.isNone(parsedNextRunAt) ||
             DateTime.toEpochMillis(parsedNextRunAt.value) > DateTime.toEpochMillis(startedAt))
         ) {
@@ -901,6 +962,8 @@ export const layer = Layer.effect(
               AND message.message_id = json_extract(run.payload_json, '$.userMessageId')
             WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
               AND json_extract(message.payload_json, '$.scheduledTaskId') = ${active.id}
+              AND message.created_at >= ${active.createdAt}
+              AND (${active.threadId} IS NULL OR run.thread_id = ${active.threadId})
             LIMIT 1
           `.pipe(
             NodeSqliteClient.readOnly,
@@ -963,8 +1026,10 @@ export const layer = Layer.effect(
 
         yield* notifyChanged;
 
-        const fireKey =
-          webhook === undefined
+        const recurring = trigger === "scheduled" && active.schedule.type !== "once";
+        const fireKey = recurring
+          ? scheduledFireKey(active, DateTime.toEpochMillis(startedAt))
+          : webhook === undefined
             ? `${active.id}:${DateTime.toEpochMillis(startedAt)}:${trigger}`
             : `${active.id}:webhook:${webhook.deliveryId}`;
         const commandId = CommandId.make(`scheduled-task:${fireKey}`);
@@ -1052,6 +1117,21 @@ export const layer = Layer.effect(
         const lastRunStatus = runSucceeded ? ("succeeded" as const) : ("failed" as const);
         const lastRunError = runSucceeded ? null : errorMessage(result.cause);
         const threadId = runSucceeded ? result.value : null;
+        if (recurring && runSucceeded) {
+          const current = yield* findTask(active.id);
+          if (current?.createdAt === active.createdAt) {
+            const next = nextRunAt(current, completedAt);
+            const changed = yield* sql`
+              UPDATE scheduled_tasks SET next_run_at = ${next}
+              WHERE task_id = ${active.id} AND created_at = ${active.createdAt}
+                AND last_run_at = ${startedAtIso} AND last_run_status = 'running'
+                AND updated_at = ${current.updatedAt}
+              RETURNING task_id
+            `;
+            if (changed.length > 0) yield* notifyChanged;
+          }
+          return { task: current ?? active, threadId, dispatchFailed: false };
+        }
         // One transaction, so an edit cannot land between reading the schedule and
         // writing the next run computed from it. The origin is read first: it reads
         // files, and the transaction holds SQLite's writer lock.
@@ -1175,6 +1255,7 @@ export const layer = Layer.effect(
     const runDueTasks = Effect.fn("ScheduledTaskService.runDueTasks")(function* () {
       const now = yield* localNow;
       const nowMs = DateTime.toEpochMillis(now);
+      yield* settleRecurringRuns(now);
       if (yield* dueTasks.isIdle(nowMs)) return;
       const readVersion = yield* dueTasks.version;
       const [next] = yield* sql<{ next_run_at: string | null }>`
@@ -1230,6 +1311,8 @@ export const layer = Layer.effect(
           Effect.gen(function* () {
             const decoded = yield* Effect.result(decodeRow(row));
             if (Result.isSuccess(decoded)) {
+              const messageId = recurringMessageId(decoded.success);
+              if (messageId !== null && (yield* findRecurringRun(messageId)) !== undefined) return;
               yield* sql`
                 UPDATE scheduled_tasks
                 SET last_run_status = 'failed',

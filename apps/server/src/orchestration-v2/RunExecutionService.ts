@@ -572,6 +572,7 @@ export interface RunExecutionServiceV2StartRootRunInput {
   >;
   readonly relatedThreadIds?: ReadonlyArray<ThreadId>;
   readonly relatedProviderThreadIds?: ReadonlyArray<ProviderThreadId>;
+  readonly recoverRefusedStart?: (error: unknown) => Effect.Effect<boolean, unknown>;
   readonly shouldStartProviderTurn?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly shouldFinalizeRun?: () => Effect.Effect<boolean, ProjectionStoreV2Error>;
   readonly hasUnpairedRunInterruptRequest?: () => Effect.Effect<boolean, never>;
@@ -1755,37 +1756,49 @@ export const layer: Layer.Layer<
               cause,
             }).pipe(
               Effect.andThen(Fiber.interrupt(providerEventFiber)),
-              Effect.andThen(Ref.get(latestProviderThread)),
-              Effect.flatMap((providerThread) =>
-                Ref.get(latestTurnItemOrdinal).pipe(
-                  Effect.flatMap((latestItemOrdinal) =>
-                    Ref.get(openRunOwnedSubagents).pipe(
-                      Effect.flatMap((openSubagents) =>
-                        writeFinalRunEvents({
-                          run: input.run,
-                          rootNode: input.rootNode,
-                          checkpointScope: input.checkpointScope,
-                          providerThread,
-                          attempt: input.attempt,
-                          writeIfRunCurrent: {
-                            activeAttemptId: input.attempt.id,
-                            expectedStatus: "running",
-                          },
-                          openRunOwnedSubagents: openSubagents,
-                          terminal: makeFailedTerminalEvent(
-                            makeProviderFailure({
-                              cause: Cause.squash(cause),
-                              class: Exit.isFailure(shouldStart) ? "unknown" : "provider_error",
-                            }),
-                            latestItemOrdinal + 1,
+              Effect.andThen(
+                Exit.isSuccess(shouldStart) && input.recoverRefusedStart !== undefined
+                  ? input.recoverRefusedStart(Cause.squash(cause))
+                  : Effect.succeed(false),
+              ),
+              Effect.flatMap((held) =>
+                held
+                  ? Effect.void
+                  : Ref.get(latestProviderThread).pipe(
+                      Effect.flatMap((providerThread) =>
+                        Ref.get(latestTurnItemOrdinal).pipe(
+                          Effect.flatMap((latestItemOrdinal) =>
+                            Ref.get(openRunOwnedSubagents).pipe(
+                              Effect.flatMap((openSubagents) =>
+                                writeFinalRunEvents({
+                                  run: input.run,
+                                  rootNode: input.rootNode,
+                                  checkpointScope: input.checkpointScope,
+                                  providerThread,
+                                  attempt: input.attempt,
+                                  writeIfRunCurrent: {
+                                    activeAttemptId: input.attempt.id,
+                                    expectedStatus: "running",
+                                  },
+                                  openRunOwnedSubagents: openSubagents,
+                                  terminal: makeFailedTerminalEvent(
+                                    makeProviderFailure({
+                                      cause: Cause.squash(cause),
+                                      class: Exit.isFailure(shouldStart)
+                                        ? "unknown"
+                                        : "provider_error",
+                                    }),
+                                    latestItemOrdinal + 1,
+                                  ),
+                                  failureItemPersisted: false,
+                                  refreshAfterTurn,
+                                }),
+                              ),
+                            ),
                           ),
-                          failureItemPersisted: false,
-                          refreshAfterTurn,
-                        }),
+                        ),
                       ),
                     ),
-                  ),
-                ),
               ),
               Effect.mapError(
                 (writeCause) =>
