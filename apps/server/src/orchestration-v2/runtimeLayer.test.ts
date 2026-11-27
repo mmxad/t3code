@@ -5321,7 +5321,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
-  it.effect("gives the existing queue first claim when an idle send beats the drain", () =>
+  it.effect.each([false, true])("gives the existing queue first claim with interleaved hold: %s", (interleavedHold) =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
       const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
@@ -5330,13 +5330,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const management = yield* ThreadManagementService.ThreadManagementService;
       const recovery = yield* ProviderRuntimeRecoveryService.ProviderRuntimeRecoveryService;
       const projections = yield* ProjectionStore.ProjectionStoreV2;
-      const threadId = ThreadId.make("batch-race");
+      const threadId = ThreadId.make(interleavedHold ? "batch-race-interleaved" : "batch-race");
       const projectId = ProjectId.make("batch-race-project");
       yield* orchestrator.dispatch({
         type: "thread.create",
         threadId,
         projectId,
-        commandId: CommandId.make("batch-race-create"),
+        commandId: CommandId.make(`${threadId}:create`),
         createdBy: "user",
         creationSource: "web",
         title: "Batch race",
@@ -5350,8 +5350,8 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         orchestrator.dispatch({
           type: "message.dispatch",
           threadId,
-          commandId: CommandId.make(`batch-race:${text}`),
-          messageId: MessageId.make(`batch-race:${text}`),
+          commandId: CommandId.make(`${threadId}:${text}`),
+          messageId: MessageId.make(`${threadId}:${text}`),
           text,
           attachments: [],
           modelSelection,
@@ -5364,11 +5364,13 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         | { type: "queue_after_active" }
         | { type: "steer_active"; targetRunId: RunId };
       yield* send("Active", { type: "start_immediately" });
-      for (const text of ["First", "Second", "Held", "/goal barrier"]) {
+      const inputs = interleavedHold ? ["First", "Held", "Second"] : ["First", "Second", "Held"];
+      for (const text of [...inputs, "/goal barrier"]) {
         yield* send(text, { type: "queue_after_active" });
       }
       const before = yield* orchestrator.getThreadProjection(threadId);
-      const [active, first, second, held, barrier] = before.runs;
+      const [active, first, middle, last, barrier] = before.runs;
+      const [second, held] = interleavedHold ? [last, middle] : [middle, last];
       assert.isDefined(active);
       assert.isDefined(first);
       assert.isDefined(second);
@@ -5440,6 +5442,14 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const after = yield* orchestrator.getThreadProjection(threadId);
       const leader = after.runs.find((run) => run.id === first.id);
       assert.isDefined(leader);
+      if (interleavedHold) {
+        assert.isUndefined(leader.queuedBatchMessageIds);
+        assert.isTrue(after.runs.find((run) => run.id === held.id)?.queueHeld);
+        assert.equal(after.runs.find((run) => run.id === second.id)?.status, "queued");
+        assert.isUndefined(after.runs.find((run) => run.id === second.id)?.batchedIntoRunId);
+        assert.equal(after.runs.find((run) => run.id === barrier.id)?.status, "queued");
+        return;
+      }
       assert.deepEqual(leader.queuedBatchMessageIds, [first.userMessageId, second.userMessageId]);
       assert.equal(after.runs.find((run) => run.id === second.id)?.batchedIntoRunId, leader.id);
       assert.isTrue(after.runs.find((run) => run.id === held.id)?.queueHeld);
