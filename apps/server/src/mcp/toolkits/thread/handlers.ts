@@ -7,6 +7,7 @@ import {
   OrchestratorMcpFailure,
   type OrchestrationV2Command,
 } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import { modelSelectionCommandType } from "@t3tools/shared/model";
 
@@ -21,7 +22,10 @@ import {
 } from "../../threadAccess.ts";
 import * as ThreadSearch from "../../../orchestration-v2/ThreadSearch.ts";
 import * as ScheduledTasks from "../../../scheduledTasks/ScheduledTaskService.ts";
-import { queuedRunsInDeliveryOrder } from "../../../orchestration-v2/QueuedRunOrder.ts";
+import {
+  queuedRunsInDeliveryOrder,
+  summarizeQueuedRuns,
+} from "../../../orchestration-v2/QueuedRunOrder.ts";
 import { ThreadToolkit } from "./tools.ts";
 
 function queueEntry(
@@ -274,6 +278,7 @@ export const layer = McpToolAccess.toLayer(ThreadToolkit, {
           const cursor = input.cursor ?? 0;
           const end = cursor + (input.limit ?? 20);
           return {
+            queue: summarizeQueuedRuns(runs, yield* Clock.currentTimeMillis),
             items: runs.slice(cursor, end).flatMap((run) => {
               const entry = queueEntry(projection, run.id, 1000);
               return entry === undefined ? [] : [entry];

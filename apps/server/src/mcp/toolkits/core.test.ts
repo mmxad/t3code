@@ -942,6 +942,7 @@ it.effect("discovers workflow stop targets and requires orchestration capability
     expect(read.isError).toBe(false);
     const result = yield* decodeThreadReadResult(read.structuredContent);
     expect(result.items[0]?.subagentId).toBe(subagentId);
+    expect(result.queue).toEqual({ depth: 0, oldestAgeMs: null });
     const call = (invocation: McpInvocationContext.McpInvocationScope) =>
       server
         .callTool({

@@ -3297,7 +3297,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       yield* dispatchThreadMutation(command, events, effects);
       if (command.wake === undefined) return;
       const wake = command.wake;
-      const watchKey = JSON.stringify([key.host, key.repository, key.number, command.startedAt]);
+      const watchKey = [key.host, key.repository, String(key.number), command.startedAt]
+        .map((part) => `${part.length}:${part}`)
+        .join("");
       const projection = yield* readCommandProjection(command.threadId);
       const tail = queuedRunsInDeliveryOrder(projection).at(-1);
       const pending = projection.messages.find((message) => message.id === tail?.userMessageId);

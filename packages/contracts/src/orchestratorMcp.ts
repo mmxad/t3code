@@ -490,7 +490,14 @@ export const OrchestratorMcpThreadTimelineItem = Schema.Struct({
 });
 export type OrchestratorMcpThreadTimelineItem = typeof OrchestratorMcpThreadTimelineItem.Type;
 
+export const OrchestratorMcpQueueSummary = Schema.Struct({
+  /** Includes held entries; the result is independent of pagination. */
+  depth: NonNegativeInt,
+  oldestAgeMs: Schema.NullOr(NonNegativeInt),
+});
+
 export const OrchestratorMcpThreadReadResult = Schema.Struct({
+  queue: OrchestratorMcpQueueSummary,
   thread: OrchestratorMcpThreadDetail,
   recentRuns: Schema.Array(OrchestratorMcpThreadRun),
   items: Schema.Array(OrchestratorMcpThreadTimelineItem),

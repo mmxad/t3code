@@ -1,3 +1,4 @@
+import { summarizeQueuedRuns } from "../orchestration-v2/QueuedRunOrder.ts";
 import {
   CommandId,
   type RunId,
@@ -3119,14 +3120,10 @@ const make = Effect.gen(function* () {
           }
         }
       }
+      const nowMs = yield* Clock.currentTimeMillis;
       return {
-        thread: threadDetail(
-          scope,
-          target,
-          timeline.totalItems,
-          shell,
-          yield* Clock.currentTimeMillis,
-        ),
+        queue: summarizeQueuedRuns(target.runs, nowMs),
+        thread: threadDetail(scope, target, timeline.totalItems, shell, nowMs),
         recentRuns: target.runs
           .toSorted((left, right) => right.ordinal - left.ordinal)
           .slice(0, input.runLimit ?? DEFAULT_THREAD_RUN_LIMIT)

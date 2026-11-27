@@ -1,3 +1,4 @@
+import * as DateTime from "effect/DateTime";
 import type { OrchestrationV2Run, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 
 export function isAutomaticCompletionRun(
@@ -29,4 +30,18 @@ export function queuedRunsInDeliveryOrder(
         left.ordinal - right.ordinal
       );
     });
+}
+
+export function summarizeQueuedRuns(
+  runs: ReadonlyArray<Pick<OrchestrationV2Run, "status" | "requestedAt">>,
+  nowMs: number,
+) {
+  let depth = 0;
+  let oldest = Infinity;
+  for (const run of runs) {
+    if (run.status !== "queued") continue;
+    depth++;
+    oldest = Math.min(oldest, DateTime.toEpochMillis(run.requestedAt));
+  }
+  return { depth, oldestAgeMs: depth === 0 ? null : Math.max(0, Math.floor(nowMs - oldest)) };
 }

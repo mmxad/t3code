@@ -5201,6 +5201,101 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
     }),
   );
 
+  it.effect("replays a synthetic burst of 100 queued text messages", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const outbox = yield* EffectOutbox.EffectOutboxV2;
+      const threadId = ThreadId.make("synthetic-queue-burst");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        threadId,
+        projectId: ProjectId.make("synthetic-burst-project"),
+        commandId: CommandId.make("synthetic-burst-create"),
+        createdBy: "user",
+        creationSource: "web",
+        title: "Synthetic queue burst",
+        modelSelection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: process.cwd(),
+      });
+      for (let i = 0; i <= 100; i++) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          threadId,
+          commandId: CommandId.make(`burst:${i}`),
+          messageId: MessageId.make(`burst:${i}`),
+          text: `Synthetic input ${i}`,
+          attachments: [],
+          createdBy: "user",
+          creationSource: "web",
+          modelSelection,
+          dispatchMode: i === 0 ? { type: "start_immediately" } : { type: "queue_after_active" },
+        });
+      }
+      const before = yield* orchestrator.getThreadProjection(threadId);
+      const active = before.runs[0];
+      if (!active) return yield* Effect.die("Missing active run");
+      assert.lengthOf(
+        before.runs.filter((run) => run.status === "queued"),
+        100,
+      );
+      const finish = Effect.fnUntraced(function* (run: typeof active) {
+        const now = yield* DateTime.now;
+        yield* sink.write({
+          events: [
+            {
+              id: EventId.make(`finish:${run.id}`),
+              type: "run.updated",
+              threadId,
+              runId: run.id,
+              providerInstanceId: run.providerInstanceId,
+              occurredAt: now,
+              payload: { ...run, status: "completed", startedAt: now, completedAt: now },
+            },
+          ],
+        });
+      });
+      let run = active;
+      let starts = 0;
+      const delivered: string[] = [];
+      while (
+        (yield* orchestrator.getThreadProjection(threadId)).runs.some(
+          (entry) => entry.status === "queued",
+        )
+      ) {
+        const afterSequence = yield* orchestrator.getThreadEventSequence(threadId);
+        yield* finish(run);
+        const promotion = yield* sink.stream({ threadId, afterSequence }).pipe(
+          Stream.filter(
+            (stored) =>
+              stored.event.type === "run.updated" && stored.event.payload.status === "starting",
+          ),
+          Stream.runHead,
+        );
+        if (Option.isNone(promotion) || promotion.value.event.type !== "run.updated")
+          return yield* Effect.die("Missing promotion");
+        run = promotion.value.event.payload;
+        const effects = yield* outbox.listByCommandId(
+          CommandId.make(`command:system:start-queued:${run.id}`),
+        );
+        assert.lengthOf(
+          effects.filter((row) => row.request.type === "provider-turn.start"),
+          1,
+        );
+        starts++;
+        delivered.push(...(run.queuedBatchMessageIds ?? [run.userMessageId]));
+      }
+      assert.deepEqual(
+        delivered,
+        Array.from({ length: 100 }, (_, i) => `burst:${i + 1}`),
+      );
+      assert.equal(starts, 1);
+    }),
+  );
+
   it.effect("gives the existing queue first claim when an idle send beats the drain", () =>
     Effect.gen(function* () {
       const orchestrator = yield* Orchestrator.OrchestratorV2;
