@@ -1441,7 +1441,7 @@ it.effect("keeps a queued message queued when promoted into a run that Stop reac
   ),
 );
 
-it.effect("queues a plain send behind the stopped queue and releases its hold", () =>
+it.effect("queues a plain send behind the stopped queue without releasing its hold", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const interruptReached = yield* Deferred.make<void>();
@@ -1499,8 +1499,8 @@ it.effect("queues a plain send behind the stopped queue and releases its hold", 
           ),
           ["queued", "sent"],
         );
-        // The user sent it, so the queue they stopped runs again once the provider stops.
-        assert.isFalse(queued.some((run) => run.queueHeld === true));
+        // A plain send is not an explicit queue resume.
+        assert.isTrue(queued.every((run) => run.queueHeld === true));
         yield* Deferred.succeed(releaseInterrupt, undefined);
         yield* Fiber.join(draining);
         assert.deepEqual(steered, []);
