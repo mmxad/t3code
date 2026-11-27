@@ -1907,6 +1907,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
 
       const batchable = (run: OrchestrationV2Run, message: OrchestrationV2ConversationMessage) =>
         run.queueHeld !== true &&
+        run.queueStandalone !== true &&
         run.queuedBatchMessageIds === undefined &&
         run.freshContext !== true &&
         run.sourcePlanRef === undefined &&
@@ -10078,7 +10079,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: queuedRootNode.id,
         providerInstanceId: queuedRun.providerInstanceId,
         occurredAt: now,
-        payload: { ...queuedRun, queuePosition: 1 },
+        payload: { ...queuedRun, queuePosition: 1, queueStandalone: true },
       });
       const stops =
         isLiveRun(target) && !(yield* stopReachedRun(command, command.threadId, target.id));
@@ -10113,7 +10114,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         nodeId: queuedRootNode.id,
         providerInstanceId: queuedRun.providerInstanceId,
         occurredAt: now,
-        payload: { ...queuedRun, queuePosition: 1 },
+        payload: { ...queuedRun, queuePosition: 1, queueStandalone: true },
       });
       const stops =
         target !== undefined &&
