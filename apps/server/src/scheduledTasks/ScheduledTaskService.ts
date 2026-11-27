@@ -892,6 +892,44 @@ export const layer = Layer.effect(
         ) {
           return { task: active, threadId: null, dispatchFailed: false };
         }
+        if (trigger === "scheduled" && active.schedule.type !== "once") {
+          // The in-memory reservation ends at dispatch, not at provider settlement.
+          const pending = yield* sql`
+            SELECT 1 FROM orchestration_v2_projection_runs AS run
+            JOIN orchestration_v2_projection_messages AS message
+              ON message.thread_id = run.thread_id
+              AND message.message_id = json_extract(run.payload_json, '$.userMessageId')
+            WHERE run.status IN ('queued', 'preparing', 'starting', 'running', 'waiting')
+              AND json_extract(message.payload_json, '$.scheduledTaskId') = ${active.id}
+            LIMIT 1
+          `.pipe(
+            NodeSqliteClient.readOnly,
+            Effect.mapError((cause) =>
+              taskError("Could not check for a pending schedule task run.", {
+                taskId: task.id,
+                cause,
+              }),
+            ),
+          );
+          if (pending.length > 0) {
+            const next = nextRunAt(active, startedAt);
+            const updated = yield* sql`
+              UPDATE scheduled_tasks SET next_run_at = ${next}, updated_at = ${startedAtIso}
+              WHERE task_id = ${active.id} AND created_at = ${active.createdAt}
+                AND updated_at = ${active.updatedAt} AND next_run_at = ${active.nextRunAt}
+                AND enabled = 1 RETURNING task_id
+            `.pipe(
+              Effect.mapError((cause) =>
+                taskError("Could not skip overlapping schedule task run.", {
+                  taskId: task.id,
+                  cause,
+                }),
+              ),
+            );
+            if (updated.length > 0) yield* notifyChanged;
+            return { task: active, threadId: null, dispatchFailed: false };
+          }
+        }
         // Reject queued deliveries after pause, same-id recreation or trigger changes.
         if (webhook !== undefined) {
           const reason =

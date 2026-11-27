@@ -418,6 +418,59 @@ it.effect("thread cleanup notifies subscribers and a finishing run cannot recrea
   }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
 );
 
+it.effect("recurring fires skip a held or running instance and resume after settlement", () =>
+  Effect.gen(function* () {
+    const sql = yield* SqlClient.SqlClient;
+    const now = "2026-09-09T12:00:00.000Z";
+    yield* insertRow(sql, { id: "repeat", enabled: 1, status: "succeeded", next: now }, now);
+    yield* sql`UPDATE scheduled_tasks SET thread_id = 'thread:test' WHERE task_id = 'repeat'`;
+    yield* sql`INSERT INTO orchestration_v2_projection_runs
+      (run_id, thread_id, ordinal, provider, status, requested_at, payload_json)
+      VALUES ('run:prior', 'thread:test', 1, 'codex', 'queued', ${now},
+        '{"userMessageId":"message:prior","queueHeld":true}')`;
+    yield* sql`INSERT INTO orchestration_v2_projection_messages
+      (message_id, thread_id, run_id, role, streaming, created_at, updated_at, payload_json)
+      VALUES ('message:prior', 'thread:test', 'run:prior', 'user', 0, ${now}, ${now},
+        '{"scheduledTaskId":"repeat"}')`;
+    yield* TestClock.setTime(Date.parse(now));
+    const sends = yield* Ref.make(0);
+    const sent = yield* Deferred.make<void>();
+    const dependencies = Layer.mergeAll(
+      ManagedPolicy.layerTest(),
+      Layer.mock(ThreadLaunchService.ThreadLaunchService)({}),
+      Layer.mock(ThreadManagementService.ThreadManagementService)({
+        sendToThread: () =>
+          Ref.update(sends, (n) => n + 1).pipe(
+            Effect.andThen(Deferred.succeed(sent, undefined)),
+            Effect.as({} as never),
+          ),
+      }),
+      Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({}),
+      Layer.mock(SecretRequests.SecretRequests)({}),
+      NodeCrypto.layer,
+      Scheduler.layer,
+    );
+    yield* Effect.scoped(
+      Effect.gen(function* () {
+        yield* Layer.build(ScheduledTaskService.layer.pipe(Layer.provide(dependencies)));
+        yield* TestClock.adjust("6 seconds");
+        const [skipped] = yield* sql<{ next_run_at: string; run_count: number }>`
+        SELECT next_run_at, run_count FROM scheduled_tasks WHERE task_id = 'repeat'`;
+        assert.notEqual(skipped?.next_run_at, now);
+        assert.equal(skipped?.run_count, 0);
+        assert.equal(yield* Ref.get(sends), 0);
+        yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'running'`;
+        yield* TestClock.adjust("60 seconds");
+        assert.equal(yield* Ref.get(sends), 0);
+        yield* sql`UPDATE orchestration_v2_projection_runs SET status = 'completed'`;
+        yield* TestClock.adjust("65 seconds");
+        yield* Deferred.await(sent);
+        assert.equal(yield* Ref.get(sends), 1);
+      }),
+    );
+  }).pipe(Effect.provide(SqlitePersistence.layerMemory)),
+);
+
 it.effect("a bound run follows its thread when promotion moves it mid-send", () =>
   Effect.gen(function* () {
     const scratch = ProjectId.make("project:scratch");
