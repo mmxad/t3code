@@ -2300,8 +2300,7 @@ describe("orchestration v2 provider switching", () => {
             modelSelection: CODEX_MODEL_SELECTION,
             responseByRunOrdinal: {
               1: "Codex current turn complete",
-              2: "Codex first queued turn complete",
-              3: "Codex second queued turn complete",
+              2: "Codex batched queued turn complete",
             },
             capturedTurns,
             holdFirstTurn: started,
@@ -2490,19 +2489,18 @@ describe("orchestration v2 provider switching", () => {
           [
             ["codex", "completed"],
             ["codex", "completed"],
-            ["codex", "completed"],
+            ["codex", "cancelled"],
             ["claudeAgent", "completed"],
           ],
         );
-        assert.deepEqual(
-          turns.map((turn) => [turn.driver, turn.text.includes("Prompt 4")]),
-          [
-            ["codex", false],
-            ["codex", false],
-            ["codex", false],
-            ["claudeAgent", true],
-          ],
-        );
+        assert.equal(projection.runs[2]?.batchedIntoRunId, projection.runs[1]?.id);
+        assert.deepEqual(turns.map((turn) => turn.driver), [CODEX_DRIVER, CODEX_DRIVER, CLAUDE_DRIVER]);
+        assert.include(turns[0]!.text, "Prompt 1");
+        const batch = turns[1]!.text;
+        assert.include(batch, "Prompt 2");
+        assert.include(batch, "Prompt 3");
+        assert.isBelow(batch.indexOf("Prompt 2"), batch.indexOf("Prompt 3"));
+        assert.include(turns[2]!.text, "Prompt 4");
         assert.lengthOf(projection.contextHandoffs, 1);
         assert.equal(projection.contextHandoffs[0]?.targetRunId, projection.runs[3]?.id);
         const handoffItem = projection.turnItems.find(
@@ -2518,11 +2516,11 @@ describe("orchestration v2 provider switching", () => {
         assert.isBelow(handoffItem?.ordinal ?? Infinity, queuedUserItem?.ordinal ?? -Infinity);
         assert.include(
           handoffItem?.type === "handoff" ? handoffItem.summary : "",
-          "Codex second queued turn complete",
+          "Codex batched queued turn complete",
         );
-        assert.include(turns[3]?.text ?? "", "Codex current turn complete");
-        assert.include(turns[3]?.text ?? "", "Codex first queued turn complete");
-        assert.include(turns[3]?.text ?? "", "Codex second queued turn complete");
+        const claude = turns[2]!.text;
+        assert.include(claude, "Codex current turn complete");
+        assert.include(claude, "Codex batched queued turn complete");
       }),
     ),
   );
