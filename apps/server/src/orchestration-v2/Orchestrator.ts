@@ -6101,7 +6101,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             turn !== undefined &&
             turn.status === "completed"))
       ) {
-        dispatchMode = { type: "start_immediately" };
+        dispatchMode = { type: "queue_after_active" };
       }
     }
     // Stop leaves the run reading as running until its provider stops. A plain
