@@ -4271,6 +4271,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
   );
 
   it.effect.each([
+    "coalesced while busy",
     "single page",
     "paginated",
     "page failure",
@@ -4326,6 +4327,47 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
       const detail = watchedPullRequestDetail({ projectId, number: key.number, at });
       const initialWatch = (yield* orchestrator.getThreadShell(threadId))?.pullRequests?.[0]?.watch;
       assert.isDefined(initialWatch);
+      if (mode === "coalesced while busy" && initialWatch !== undefined) {
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("watch-busy"),
+          messageId: MessageId.make("watch-busy"),
+          threadId,
+          text: "Active",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+        });
+        const send = (id: string) =>
+          orchestrator.dispatch({
+            type: "thread.pull-request-watch.sync",
+            commandId: CommandId.make(`watch:${id}`),
+            threadId,
+            ...key,
+            startedAt: initialWatch.startedAt,
+            watch: initialWatch,
+            wake: {
+              messageId: MessageId.make(`watch:${id}`),
+              text: id,
+              notification: { source: { kind: "monitor" }, outcome: "updated", summary: id },
+            },
+          });
+        yield* send("First report");
+        yield* send("Second report");
+        yield* send("Second report"); // same receipt must not add another copy
+        const rows = yield* orchestrator.getThreadRecords(threadId, ["runs", "messages"]);
+        assert.lengthOf(
+          rows.runs.filter((run) => run.status === "queued"),
+          1,
+        );
+        assert.deepEqual(
+          rows.messages.filter((message) => message.notification).map((message) => message.text),
+          ["First report\n\nSecond report"],
+        );
+        return;
+      }
+
       const remark: PullRequestComment = {
         id: "review-1",
         kind: "review-comment",

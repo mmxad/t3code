@@ -3296,6 +3296,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       }
       yield* dispatchThreadMutation(command, events, effects);
       if (command.wake === undefined) return;
+      const wake = command.wake;
+      const watchKey = JSON.stringify([key.host, key.repository, key.number, command.startedAt]);
+      const projection = yield* readCommandProjection(command.threadId);
+      const tail = queuedRunsInDeliveryOrder(projection).at(-1);
+      const pending = projection.messages.find((message) => message.id === tail?.userMessageId);
+      const previous = pending?.notification;
+      // Only the queue tail can absorb an update without moving it ahead of other work.
+      // Preserve both reports: the watch persists deltas, not a complete snapshot.
+      if (
+        tail !== undefined &&
+        tail.queueHeld !== true &&
+        pending !== undefined &&
+        pending.creationSource === "server" &&
+        pending.createdBy === "agent" &&
+        previous?.source.kind === "monitor" &&
+        previous.source.watchKey === watchKey &&
+        pending.text.length + wake.text.length <= 32_000
+      ) {
+        const now = yield* DateTime.now;
+        yield* emit(
+          events,
+          command,
+        )({
+          type: "message.updated",
+          threadId: command.threadId,
+          runId: tail.id,
+          providerInstanceId: tail.providerInstanceId,
+          occurredAt: now,
+          payload: {
+            ...pending,
+            text: `${pending.text}\n\n${wake.text}`,
+            updatedAt: now,
+            notification: {
+              ...wake.notification,
+              source: { kind: "monitor", watchKey },
+              outcome: previous.outcome === "failed" ? "failed" : wake.notification.outcome,
+            },
+          },
+        });
+        return;
+      }
       yield* dispatchMessage(
         {
           type: "message.dispatch",
@@ -3303,7 +3344,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           threadId: command.threadId,
           messageId: command.wake.messageId,
           text: command.wake.text,
-          notification: command.wake.notification,
+          notification: { ...wake.notification, source: { kind: "monitor", watchKey } },
           attachments: [],
           dispatchMode: { type: "queue_after_active" },
           createdBy: "agent",
