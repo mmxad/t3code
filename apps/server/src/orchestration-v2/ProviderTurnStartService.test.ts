@@ -285,6 +285,7 @@ function makeLocalCommandHarness(input: {
   readonly interruptRunBeforeOpenFailure?: boolean;
   readonly writeFailure?: unknown;
   readonly failReadsAfterRunning?: boolean;
+  readonly batch?: boolean;
   readonly previousTurn?: {
     readonly runStatus: "failed" | "completed";
     readonly turnStatus: "running" | "completed" | "interrupted";
@@ -318,6 +319,7 @@ function makeLocalCommandHarness(input: {
   const newInstanceId = ProviderInstanceId.make("codex-personal");
   const checkpointScopeId = CheckpointScopeId.make("scope-native-account-command");
   const messageId = MessageId.make("message-native-account-command");
+  const followerId = MessageId.make("message-batch-follower");
   const run: OrchestrationV2ThreadProjection["runs"][number] = {
     id: runId,
     threadId,
@@ -326,6 +328,7 @@ function makeLocalCommandHarness(input: {
     modelSelection: { instanceId: newInstanceId, model: "gpt-5.4" },
     providerThreadId,
     userMessageId: messageId,
+    ...(input.batch ? { queuedBatchMessageIds: [messageId, followerId] } : {}),
     rootNodeId,
     activeAttemptId: attemptId,
     status: "starting",
@@ -450,6 +453,7 @@ function makeLocalCommandHarness(input: {
         text,
       })),
       message,
+      ...(input.batch ? [{ ...message, id: followerId, text: "Second input" }] : []),
     ],
     checkpointScopes: [
       {
@@ -1771,6 +1775,29 @@ effectIt.effect("fails the run instead of replacing a native thread another clie
         failure: { class: "provider_error", message: detail },
       },
     ]);
+  }),
+);
+
+effectIt.effect("holds a batch only for a typed pre-prompt refusal", () =>
+  Effect.gen(function* () {
+    const harness = makeLocalCommandHarness({ text: "First input", batch: true, failReadsAfterRunning: true });
+    yield* harness.start;
+    const recover = harness.startRootRun.mock.calls[0]?.[0].recoverRefusedStart;
+    if (recover === undefined) return yield* Effect.die("Missing refusal recovery hook");
+    const before = harness.projection().runs.at(-1)!;
+    expect(before.status).toBe("running");
+    expect(yield* recover(new Error("Connection lost after dispatch"))).toBe(false);
+    expect(harness.projection().runs.at(-1)).toEqual(before);
+    const refusal = { cause: { _tag: "ClaudeBackgroundWorkBlocksQueryReplacementError" } };
+    expect(yield* recover(refusal)).toBe(true);
+    expect(harness.projection().runs.at(-1)).toMatchObject({
+      status: "queued",
+      queueHeld: true,
+      queuedBatchMessageIds: before.queuedBatchMessageIds,
+    });
+    expect(harness.projection().messages.map((message) => message.text)).toEqual(["First input", "Second input"]);
+    expect(yield* recover(refusal)).toBe(false);
+    expect(harness.startRootRun).toHaveBeenCalledOnce();
   }),
 );
 
