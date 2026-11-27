@@ -3206,6 +3206,16 @@ describe("orchestration v2 provider switching", () => {
 
             if (delivery === "automatic") {
               yield* dispatch("Take over the work", selection);
+              const held = yield* orchestrator.getThreadProjection(threadId);
+              assert.equal(held.runs.find((run) => run.id === wake.id)?.status, "queued");
+              assert.lengthOf(yield* Ref.get(capturedTurns), 1);
+              yield* orchestrator.dispatch({
+                type: "thread.model-selection.set",
+                commandId: CommandId.make("select"),
+                threadId,
+                modelSelection: selection,
+              });
+              yield* orchestrator.dispatch({ type: "queue.resume", commandId: CommandId.make("resume"), threadId });
             } else {
               yield* orchestrator.dispatch({
                 type: "thread.model-selection.set",
@@ -3219,11 +3229,12 @@ describe("orchestration v2 provider switching", () => {
                 threadId,
               });
             }
+            const expectedLastRunId = (yield* orchestrator.getThreadProjection(threadId)).runs.at(-1)!.id;
             yield* orchestrator.streamStoredEvents.pipe(
               Stream.filter(
                 ({ event }) =>
                   event.type === "run.updated" &&
-                  event.runId === wake.id &&
+                  event.runId === expectedLastRunId &&
                   (event.payload.status === "completed" || event.payload.status === "failed"),
               ),
               Stream.runHead,
@@ -3232,7 +3243,7 @@ describe("orchestration v2 provider switching", () => {
             const after = yield* orchestrator.getThreadProjection(threadId);
             const turns = yield* Ref.get(capturedTurns);
             assert.lengthOf(turns, delivery === "automatic" ? 3 : 2);
-            const executed = turns.at(-1)!;
+            const executed = turns[1]!;
             assert.equal(executed.driver, compatible ? CODEX_DRIVER : CLAUDE_DRIVER);
             assert.include(executed.text, "Review the new PR comments");
             assert.deepEqual(executed.modelSelection, selection);
@@ -3244,8 +3255,10 @@ describe("orchestration v2 provider switching", () => {
             assert.equal(delivered.providerThreadId, executed.providerThreadId);
             assert.equal(after.thread.activeProviderThreadId, delivered.providerThreadId);
             if (delivery === "automatic") {
-              assert.equal(executed.providerThreadId, turns[1]!.providerThreadId);
-              assert.equal(executed.nativeThreadId, turns[1]!.nativeThreadId);
+              assert.include(turns[1]!.text, "Review the new PR comments");
+              assert.include(turns[2]!.text, "Take over the work");
+              assert.equal(turns[2]!.providerThreadId, turns[1]!.providerThreadId);
+              assert.equal(turns[2]!.nativeThreadId, turns[1]!.nativeThreadId);
             }
             if (compatible) {
               assert.equal(executed.nativeThreadId, turns[0]!.nativeThreadId);
