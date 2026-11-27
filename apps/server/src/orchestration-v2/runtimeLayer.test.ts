@@ -6643,9 +6643,10 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         branch: null,
         worktreePath: process.cwd(),
       });
-      const dispatch = (key: string, start: boolean) =>
+      const dispatch = (key: string, start: boolean, manualContinuationOfRunId?: RunId) =>
         orchestrator.dispatch({
           type: "message.dispatch",
+          ...(manualContinuationOfRunId === undefined ? {} : { manualContinuationOfRunId }),
           createdBy: "user",
           creationSource: "web",
           commandId: CommandId.make(`${threadId}:message:${key}`),
@@ -6672,7 +6673,7 @@ it.layer(layerTest)("OrchestrationV2LayerLive lifecycle", (it) => {
         runId: (yield* runFor("active")).id,
         holdQueue: true,
       });
-      yield* dispatch("continue", true);
+      yield* dispatch("continue", true, (yield* runFor("active")).id);
       yield* orchestrator.dispatch({
         type: "queue.resume",
         commandId: CommandId.make(`${threadId}:resume`),
